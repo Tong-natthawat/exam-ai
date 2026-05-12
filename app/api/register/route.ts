@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
+import { put } from "@vercel/blob";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { addDocuments, create } from "@/lib/db";
@@ -22,7 +21,6 @@ const RegisterSchema = z.object({
 });
 
 function sanitizeFilename(name: string): string {
-  // Strip any directory components, then replace anything outside [A-Za-z0-9._-] with _
   const base = name.split(/[\\/]/).pop() ?? "file";
   const cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_");
   return cleaned.length > 0 ? cleaned : "file";
@@ -64,13 +62,12 @@ export async function POST(request: Request) {
   }
   const data = parsed.data;
 
-  // Collect files BEFORE creating the registration so we can fail fast on size
   const fileEntries = form.getAll("documents").filter(
     (v): v is File => typeof v === "object" && v !== null && "arrayBuffer" in v,
   );
 
   for (const file of fileEntries) {
-    if (file.size === 0) continue; // browsers often submit empty file slot
+    if (file.size === 0) continue;
     if (file.size > MAX_FILE_SIZE) {
       return NextResponse.json(
         { error: `File "${file.name}" exceeds 10 MB limit` },
@@ -93,30 +90,28 @@ export async function POST(request: Request) {
   });
 
   const docs: Document[] = [];
-  if (fileEntries.length > 0) {
-    const uploadDir = path.join(process.cwd(), "uploads", refCode);
-    await fs.mkdir(uploadDir, { recursive: true });
+  for (const file of fileEntries) {
+    if (file.size === 0) continue;
+    const sanitized = sanitizeFilename(file.name);
+    const pathname = `${refCode}/${nanoid(8)}-${sanitized}`;
+    const blob = await put(pathname, file, {
+      access: "public",
+      addRandomSuffix: false,
+      contentType: file.type || "application/octet-stream",
+    });
+    docs.push({
+      id: nanoid(12),
+      filename: file.name,
+      url: blob.url,
+      pathname: blob.pathname,
+      mimetype: file.type || "application/octet-stream",
+      size: file.size,
+      uploadedAt: new Date().toISOString(),
+    });
+  }
 
-    for (const file of fileEntries) {
-      if (file.size === 0) continue;
-      const sanitized = sanitizeFilename(file.name);
-      const storedName = `${nanoid(8)}-${sanitized}`;
-      const dest = path.join(uploadDir, storedName);
-      const buf = Buffer.from(await file.arrayBuffer());
-      await fs.writeFile(dest, buf);
-      docs.push({
-        id: nanoid(12),
-        filename: file.name,
-        storedName,
-        mimetype: file.type || "application/octet-stream",
-        size: file.size,
-        uploadedAt: new Date().toISOString(),
-      });
-    }
-
-    if (docs.length > 0) {
-      await addDocuments(reg.id, docs);
-    }
+  if (docs.length > 0) {
+    await addDocuments(reg.id, docs);
   }
 
   return NextResponse.json({ refCode }, { status: 201 });

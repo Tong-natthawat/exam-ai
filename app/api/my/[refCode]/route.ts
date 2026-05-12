@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { promises as fs } from "fs";
-import path from "path";
+import { put, del } from "@vercel/blob";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import {
@@ -125,21 +124,21 @@ export async function POST(
     }
   }
 
-  const uploadDir = path.join(process.cwd(), "uploads", refCode);
-  await fs.mkdir(uploadDir, { recursive: true });
-
   const docs: Document[] = [];
   for (const file of fileEntries) {
     if (file.size === 0) continue;
     const sanitized = sanitizeFilename(file.name);
-    const storedName = `${nanoid(8)}-${sanitized}`;
-    const dest = path.join(uploadDir, storedName);
-    const buf = Buffer.from(await file.arrayBuffer());
-    await fs.writeFile(dest, buf);
+    const pathname = `${refCode}/${nanoid(8)}-${sanitized}`;
+    const blob = await put(pathname, file, {
+      access: "public",
+      addRandomSuffix: false,
+      contentType: file.type || "application/octet-stream",
+    });
     docs.push({
       id: nanoid(12),
       filename: file.name,
-      storedName,
+      url: blob.url,
+      pathname: blob.pathname,
       mimetype: file.type || "application/octet-stream",
       size: file.size,
       uploadedAt: new Date().toISOString(),
@@ -147,10 +146,7 @@ export async function POST(
   }
 
   if (docs.length === 0) {
-    return NextResponse.json(
-      { error: "No files provided" },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: "No files provided" }, { status: 400 });
   }
 
   const updated = await addDocuments(auth.registration.id, docs);
@@ -168,32 +164,18 @@ export async function DELETE(
   const url = new URL(request.url);
   const docId = url.searchParams.get("docId");
   if (!docId) {
-    return NextResponse.json(
-      { error: "Missing docId" },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: "Missing docId" }, { status: 400 });
   }
 
   const doc = auth.registration.documents.find((d) => d.id === docId);
   if (!doc) {
-    return NextResponse.json(
-      { error: "Document not found" },
-      { status: 404 },
-    );
+    return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 
-  // Best-effort unlink. Resolve and confirm the resulting path stays inside
-  // the registration's upload directory to avoid accidental escapes.
   try {
-    const uploadDir = path.resolve(
-      path.join(process.cwd(), "uploads", refCode),
-    );
-    const target = path.resolve(path.join(uploadDir, doc.storedName));
-    if (target.startsWith(uploadDir + path.sep) || target === uploadDir) {
-      await fs.unlink(target).catch(() => undefined);
-    }
+    await del(doc.url);
   } catch {
-    // ignore filesystem errors – we still remove the db record
+    // swallow — still remove the db record
   }
 
   const updated = await removeDocument(auth.registration.id, docId);

@@ -244,9 +244,7 @@ function DocumentsSection({
             >
               <div className="flex flex-col min-w-0">
                 <a
-                  href={`/api/files/${encodeURIComponent(
-                    refCode,
-                  )}/${encodeURIComponent(d.storedName)}`}
+                  href={d.url}
                   className="text-sm font-medium text-blue-700 hover:underline truncate"
                   target="_blank"
                   rel="noreferrer"

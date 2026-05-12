@@ -1,7 +1,8 @@
 export type Document = {
   id: string;
   filename: string;
-  storedName: string;
+  url: string;
+  pathname: string;
   mimetype: string;
   size: number;
   uploadedAt: string;
@@ -19,8 +20,4 @@ export type Registration = {
   documents: Document[];
   createdAt: string;
   updatedAt: string;
-};
-
-export type DbShape = {
-  registrations: Registration[];
 };

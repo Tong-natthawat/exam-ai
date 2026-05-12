@@ -98,9 +98,7 @@ export default async function AdminDetailPage({
                     </p>
                   </div>
                   <a
-                    href={`/api/admin/files/${reg.id}/${encodeURIComponent(
-                      doc.storedName,
-                    )}`}
+                    href={doc.url}
                     className="shrink-0 rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 shadow-sm hover:bg-gray-100"
                     target="_blank"
                     rel="noopener noreferrer"
