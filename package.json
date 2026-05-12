@@ -10,7 +10,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@upstash/redis": "^1.38.0",
     "@vercel/blob": "^2.3.3",
     "bcryptjs": "^3.0.3",
     "jose": "^6.2.3",

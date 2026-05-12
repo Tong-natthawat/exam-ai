@@ -1,58 +1,50 @@
-# Deploy to Vercel
+# Deploy to Vercel (Vercel-only, no third-party services)
 
-This branch (`production`) is wired for Vercel:
+This branch (`production`) uses **only Vercel Blob** — no external database, no Upstash, no Neon. The whole registration "database" lives as a single `db.json` blob, and uploaded documents are separate blobs in the same store.
 
-- **Database:** Upstash Redis (JSON-as-value, similar to the JSON-file approach on `main`)
-- **File storage:** Vercel Blob (public URLs)
-- **Auth:** unchanged — admin login via env vars + JWT cookie, user login via refCode + password
-
-The `main` branch keeps the local JSON-file + filesystem-uploads version for offline dev or running behind a Cloudflare Tunnel.
+`main` keeps the local JSON-file + filesystem-uploads version for offline dev or running behind a Cloudflare Tunnel.
 
 ---
 
 ## 1. One-time setup in Vercel
 
 ### a. Import the repo
+1. <https://vercel.com/new> → Import the GitHub repo.
+2. In the project's **Git settings**, set the production branch to `production`.
 
-1. Push this branch to GitHub (already done if you're reading this on a deploy).
-2. <https://vercel.com/new> → Import the repo → **set Production branch to `production`** in the Git settings.
-
-### b. Create the storage
-
-In the Vercel dashboard for the project:
-
-1. **Storage → Create → Upstash (Redis)** → Connect to the project.
-   Vercel injects `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
-2. **Storage → Create → Blob** → Connect to the project.
-   Vercel injects `BLOB_READ_WRITE_TOKEN`.
+### b. Create the Blob store
+1. Project → **Storage** → **Create** → **Blob** → name it anything (e.g. `event-registration`) → **Connect to project**.
+2. Vercel auto-injects `BLOB_READ_WRITE_TOKEN` into all three environments (Production, Preview, Development).
 
 ### c. Add the secrets
-
-In **Settings → Environment Variables**, add (all three environments — Production, Preview, Development):
+**Settings → Environment Variables** → add for all three environments:
 
 | Name | Example | How to get |
 |---|---|---|
 | `ADMIN_USER` | `admin` | choose |
-| `ADMIN_PASS` | `admin123` | choose — use a real password for real use |
+| `ADMIN_PASS` | `admin123` | choose — use a real password if this isn't a demo |
 | `JWT_SECRET` | `<64 hex chars>` | `openssl rand -hex 32` |
 
 Redeploy after adding env vars (Deployments → ⋯ → Redeploy).
+
+That's it — no other accounts, no extra dashboards.
 
 ---
 
 ## 2. Local development on this branch
 
-Local dev hits the same Upstash + Blob you set up on Vercel — needs internet.
+Local dev reads/writes the same Vercel Blob store as production — needs internet.
 
 ```bash
-cp .env.example .env.local
-# fill in the 5 variables above (pull the Upstash + Blob values from
-# Vercel CLI: `vercel env pull .env.local`)
+# pull all envs from Vercel into .env.local
+vercel link
+vercel env pull .env.local
+
 yarn install
 yarn dev
 ```
 
-`vercel env pull` is the fastest path: it copies all envs from the Vercel project into `.env.local`.
+If you don't have the Vercel CLI: `npm i -g vercel`. The first `vercel link` asks which project this folder maps to.
 
 ---
 
@@ -66,25 +58,42 @@ Once the deploy is green:
 4. Delete a file → reload → fewer files
 5. Add a file → reload → more files
 6. `/admin/login` → use the env credentials → see the list
-7. Open detail → click **Download Name Tag PDF** → valid PDF
+7. Open detail → **Download Name Tag PDF** → valid PDF
 
 ---
 
-## 4. Differences vs. the `main` branch
+## 4. How the "DB" works
+
+- `db.json` blob holds `{ registrations: [...] }` — the whole table as one JSON document.
+- On every write, we read the current blob, modify in memory, then `put('db.json', ..., { allowOverwrite: true, addRandomSuffix: false, cacheControlMaxAge: 0 })` to overwrite.
+- Reads use `fetch(url, { cache: 'no-store' })` to bypass the CDN cache so every request sees the latest state.
+- The URL of the `db.json` blob is resolved once via `list({ prefix: 'db.json' })` and cached in the running serverless instance.
+- Uploaded files are separate blobs at `<refCode>/<rand>-<filename>` — public URLs stored on the `Document` record.
+
+---
+
+## 5. Trade-offs to know
+
+This setup is great for a demo and acceptable for small events. It is **not** suitable for production at scale:
+
+1. **No transactions / concurrent-write safety.** Two requests writing at the same time can clobber each other (one set of changes is lost). Single-tester demos are fine; real registration spikes are not. Fix: move to Vercel Postgres / Neon / Upstash KV.
+2. **Public blobs.** `@vercel/blob` only supports `access: 'public'`. The `db.json` blob URL contains every registration's `passwordHash`, email, and phone. The URL is *not* enumerable from outside (the store host hash is random), but anyone who learns the URL can read the data. For demo use it is OK; for real PII it is not.
+3. **Read = network call.** Every page load fetches the blob over HTTPS (~50-200 ms). Fine at low traffic.
+
+If any of those are a problem, plug in a real database — only `lib/db.ts` needs to change; the rest of the app stays as is.
+
+---
+
+## 6. Differences vs. the `main` branch
 
 | Concern | `main` | `production` |
 |---|---|---|
-| Database | `data/db.json` on local disk | Upstash Redis (hash `regs` + hash `refcodes`) |
-| Uploads | `./uploads/<refCode>/<name>` | Vercel Blob (`<refCode>/<rand>-<name>`) |
+| Database | `data/db.json` on local disk | single `db.json` in Vercel Blob |
+| Uploads | `./uploads/<refCode>/<name>` on local disk | one blob per file in Vercel Blob |
 | File serving | `/api/files/...` and `/api/admin/files/...` route handlers | direct public Blob URLs |
 | `Document.storedName` | filename on disk | removed |
-| `Document.url`, `Document.pathname` | — | added (Blob URL + path) |
-| Tests requiring DB | `tests/db.test.ts` runs against JSON file | removed (would need a real Upstash) |
+| `Document.url`, `Document.pathname` | — | added (Blob URL + pathname) |
+| Tests requiring DB | `tests/db.test.ts` runs against JSON file | removed (would need live Blob) |
+| External services | none | none — only Vercel |
 
-Both branches share the same types, auth, refCode generator, PDF builder, admin middleware, and UI.
-
----
-
-## 5. Public-URL caveat
-
-`@vercel/blob` only supports `access: 'public'`. Uploaded documents are reachable by anyone with the URL. The URLs include a random component, but they are not gated. If sensitive documents are a real concern, proxy reads through an API route that checks the user/admin session before issuing a signed Blob URL — out of scope for this demo.
+Auth, refCode generator, admin middleware, PDF builder, and UI are identical.

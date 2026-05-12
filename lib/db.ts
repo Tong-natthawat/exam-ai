@@ -1,57 +1,74 @@
-import { Redis } from "@upstash/redis";
+import { put, list } from "@vercel/blob";
 import { nanoid } from "nanoid";
 import type { Document, Registration } from "@/types/registration";
 
-const REGS_KEY = "regs";
-const REFCODES_KEY = "refcodes";
+const DB_PATHNAME = "db.json";
 
-let _redis: Redis | null = null;
-function redis(): Redis {
-  if (_redis) return _redis;
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) {
+type DbShape = { registrations: Registration[] };
+
+let cachedUrl: string | null = null;
+
+function ensureToken(): void {
+  if (!process.env.BLOB_READ_WRITE_TOKEN) {
     throw new Error(
-      "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be set",
+      "BLOB_READ_WRITE_TOKEN is not set — create a Vercel Blob store and connect it to this project",
     );
   }
-  _redis = new Redis({ url, token });
-  return _redis;
 }
 
-function parseReg(value: unknown): Registration | null {
-  if (!value) return null;
-  if (typeof value === "string") {
-    try {
-      return JSON.parse(value) as Registration;
-    } catch {
-      return null;
-    }
+async function resolveDbUrl(): Promise<string | null> {
+  if (cachedUrl) return cachedUrl;
+  ensureToken();
+  const { blobs } = await list({ prefix: DB_PATHNAME, limit: 1 });
+  const found = blobs.find((b) => b.pathname === DB_PATHNAME);
+  if (found) {
+    cachedUrl = found.url;
+    return found.url;
   }
-  if (typeof value === "object") return value as Registration;
   return null;
 }
 
+async function readDb(): Promise<DbShape> {
+  const url = await resolveDbUrl();
+  if (!url) return { registrations: [] };
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) return { registrations: [] };
+  try {
+    return (await res.json()) as DbShape;
+  } catch {
+    return { registrations: [] };
+  }
+}
+
+async function writeDb(db: DbShape): Promise<void> {
+  ensureToken();
+  const blob = await put(DB_PATHNAME, JSON.stringify(db), {
+    access: "public",
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    contentType: "application/json",
+    cacheControlMaxAge: 0,
+  });
+  cachedUrl = blob.url;
+}
+
 export async function listAll(): Promise<Registration[]> {
-  const raw = (await redis().hvals(REGS_KEY)) as unknown[] | null;
-  if (!raw) return [];
-  const items = raw
-    .map(parseReg)
-    .filter((r): r is Registration => r !== null);
-  return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const db = await readDb();
+  return [...db.registrations].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
 }
 
 export async function getById(id: string): Promise<Registration | null> {
-  const value = await redis().hget(REGS_KEY, id);
-  return parseReg(value);
+  const db = await readDb();
+  return db.registrations.find((r) => r.id === id) ?? null;
 }
 
 export async function getByRefCode(
   refCode: string,
 ): Promise<Registration | null> {
-  const id = (await redis().hget(REFCODES_KEY, refCode)) as string | null;
-  if (!id) return null;
-  return getById(id);
+  const db = await readDb();
+  return db.registrations.find((r) => r.refCode === refCode) ?? null;
 }
 
 export type CreateInput = {
@@ -65,6 +82,7 @@ export type CreateInput = {
 };
 
 export async function create(input: CreateInput): Promise<Registration> {
+  const db = await readDb();
   const now = new Date().toISOString();
   const reg: Registration = {
     id: nanoid(12),
@@ -79,9 +97,8 @@ export async function create(input: CreateInput): Promise<Registration> {
     createdAt: now,
     updatedAt: now,
   };
-  const client = redis();
-  await client.hset(REGS_KEY, { [reg.id]: JSON.stringify(reg) });
-  await client.hset(REFCODES_KEY, { [reg.refCode]: reg.id });
+  db.registrations.push(reg);
+  await writeDb(db);
   return reg;
 }
 
@@ -91,14 +108,16 @@ export async function update(
     Pick<Registration, "name" | "email" | "phone" | "organization" | "notes">
   >,
 ): Promise<Registration> {
-  const reg = await getById(id);
-  if (!reg) throw new Error("Registration not found");
+  const db = await readDb();
+  const idx = db.registrations.findIndex((r) => r.id === id);
+  if (idx === -1) throw new Error("Registration not found");
   const updated: Registration = {
-    ...reg,
+    ...db.registrations[idx],
     ...patch,
     updatedAt: new Date().toISOString(),
   };
-  await redis().hset(REGS_KEY, { [id]: JSON.stringify(updated) });
+  db.registrations[idx] = updated;
+  await writeDb(db);
   return updated;
 }
 
@@ -106,14 +125,17 @@ export async function addDocuments(
   id: string,
   docs: Document[],
 ): Promise<Registration> {
-  const reg = await getById(id);
-  if (!reg) throw new Error("Registration not found");
+  const db = await readDb();
+  const idx = db.registrations.findIndex((r) => r.id === id);
+  if (idx === -1) throw new Error("Registration not found");
+  const reg = db.registrations[idx];
   const updated: Registration = {
     ...reg,
     documents: [...reg.documents, ...docs],
     updatedAt: new Date().toISOString(),
   };
-  await redis().hset(REGS_KEY, { [id]: JSON.stringify(updated) });
+  db.registrations[idx] = updated;
+  await writeDb(db);
   return updated;
 }
 
@@ -121,13 +143,16 @@ export async function removeDocument(
   id: string,
   docId: string,
 ): Promise<Registration> {
-  const reg = await getById(id);
-  if (!reg) throw new Error("Registration not found");
+  const db = await readDb();
+  const idx = db.registrations.findIndex((r) => r.id === id);
+  if (idx === -1) throw new Error("Registration not found");
+  const reg = db.registrations[idx];
   const updated: Registration = {
     ...reg,
     documents: reg.documents.filter((d) => d.id !== docId),
     updatedAt: new Date().toISOString(),
   };
-  await redis().hset(REGS_KEY, { [id]: JSON.stringify(updated) });
+  db.registrations[idx] = updated;
+  await writeDb(db);
   return updated;
 }
